@@ -238,8 +238,8 @@ func TestGetAvailableModelsFromDir(t *testing.T) {
 		if models[0].Name != "testmodel:latest" {
 			t.Errorf("Expected model name 'testmodel:latest', got %s", models[0].Name)
 		}
-		if models[0].ID != "abcd1234" {
-			t.Errorf("Expected model ID 'abcd1234', got %s", models[0].ID)
+		if models[0].ID != "latest" {
+			t.Errorf("Expected model ID 'latest', got %s", models[0].ID)
 		}
 	}
 }

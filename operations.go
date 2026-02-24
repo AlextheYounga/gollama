@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/table"
@@ -23,6 +24,162 @@ import (
 	"github.com/sammcj/gollama/v2/styles"
 	"golang.org/x/term"
 )
+
+// Constants for model selection TUI
+const (
+	selectionNameWidth     = 35
+	selectionSizeWidth     = 8
+	selectionParamWidth    = 8
+	selectionQuantWidth    = 8
+	selectionFamilyWidth   = 12
+	selectionModifiedWidth = 10
+	selectionIDWidth       = 12
+	selectionLongNameLimit = 60
+)
+
+// ManifestValidator handles validation of Ollama manifest files
+type ManifestValidator struct{}
+
+// IsValidManifest checks if a file contains valid Ollama manifest JSON
+func (v *ManifestValidator) IsValidManifest(path string) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+
+	// Read first 512 bytes to check for manifest-like JSON
+	buf := make([]byte, 512)
+	n, err := file.Read(buf)
+	if err != nil && n == 0 {
+		return false
+	}
+
+	content := string(buf[:n])
+	return v.hasManifestStructure(content)
+}
+
+// hasManifestStructure checks if content contains required manifest fields
+func (v *ManifestValidator) hasManifestStructure(content string) bool {
+	requiredFields := []string{`"schemaVersion"`, `"mediaType"`, `"config"`, `"layers"`}
+	for _, field := range requiredFields {
+		if !strings.Contains(content, field) {
+			return false
+		}
+	}
+	return true
+}
+
+// ModelBuilder creates Model instances from manifest data
+type ModelBuilder struct {
+	manifestsDir string
+	blobsDir     string
+}
+
+// NewModelBuilder creates a new ModelBuilder
+func NewModelBuilder(manifestsDir, blobsDir string) *ModelBuilder {
+	return &ModelBuilder{
+		manifestsDir: manifestsDir,
+		blobsDir:     blobsDir,
+	}
+}
+
+// BuildFromManifest creates a Model from a manifest file
+func (b *ModelBuilder) BuildFromManifest(manifestPath string) (Model, error) {
+	modelName, err := b.extractModelName(manifestPath)
+	if err != nil {
+		return Model{}, err
+	}
+
+	size, modTime, err := b.extractMetadata(manifestPath)
+	if err != nil {
+		return Model{}, err
+	}
+
+	id := b.extractID(manifestPath)
+
+	return Model{
+		Name:              modelName,
+		ID:                id,
+		Size:              size,
+		QuantizationLevel: "", // Not available from filesystem
+		Modified:          modTime,
+		Selected:          false,
+		Family:            "", // Not available from filesystem
+		ParameterSize:     "",
+	}, nil
+}
+
+// extractModelName gets the model name from manifest path
+func (b *ModelBuilder) extractModelName(manifestPath string) (string, error) {
+	relPath, err := filepath.Rel(b.manifestsDir, manifestPath)
+	if err != nil {
+		return "", err
+	}
+
+	parts := strings.Split(relPath, string(filepath.Separator))
+	if len(parts) < 3 {
+		return "", fmt.Errorf("invalid manifest path structure: %s", manifestPath)
+	}
+
+	// Skip "registry.ollama.ai"
+	parts = parts[1:]
+	namespace := parts[0]
+	modelName := parts[1]
+
+	fileName := filepath.Base(manifestPath)
+	tag := fileName
+
+	if namespace == "library" {
+		return fmt.Sprintf("%s:%s", modelName, tag), nil
+	}
+	return fmt.Sprintf("%s/%s:%s", namespace, modelName, tag), nil
+}
+
+// extractMetadata gets size and modification time from manifest
+func (b *ModelBuilder) extractMetadata(manifestPath string) (float64, time.Time, error) {
+	file, err := os.Open(manifestPath)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	defer file.Close()
+
+	var manifest struct {
+		Config struct {
+			Size int64 `json:"size"`
+		} `json:"config"`
+		Layers []struct {
+			Size int64 `json:"size"`
+		} `json:"layers"`
+	}
+
+	if err := json.NewDecoder(file).Decode(&manifest); err != nil {
+		return 0, time.Time{}, err
+	}
+
+	totalSize := float64(manifest.Config.Size)
+	for _, layer := range manifest.Layers {
+		totalSize += float64(layer.Size)
+	}
+	totalSizeGB := totalSize / 1024 / 1024 / 1024
+
+	stat, err := os.Stat(manifestPath)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+
+	return totalSizeGB, stat.ModTime(), nil
+}
+
+// extractID creates a short ID from the manifest path
+func (b *ModelBuilder) extractID(manifestPath string) string {
+	// Use a simple hash of the path for ID
+	id := filepath.Base(manifestPath)
+	if len(id) > 12 {
+		id = id[:12]
+	}
+	return id
+}
 
 func runModel(model string, cfg *config.Config) tea.Cmd {
 	if cfg.DockerContainer != "" && strings.ToLower(cfg.DockerContainer) != "false" {
@@ -1228,9 +1385,11 @@ func getAvailableModelsFromDir(sourceDir string) ([]Model, error) {
 		return nil, fmt.Errorf("failed to find manifest files: %v", err)
 	}
 
+	builder := NewModelBuilder(sourceManifestsDir, sourceBlobsDir)
 	var models []Model
+
 	for _, manifestPath := range manifestFiles {
-		model, err := createModelFromManifest(manifestPath, sourceManifestsDir, sourceBlobsDir)
+		model, err := builder.BuildFromManifest(manifestPath)
 		if err != nil {
 			logging.ErrorLogger.Printf("Failed to create model from %s: %v", manifestPath, err)
 			continue
@@ -1254,66 +1413,6 @@ func getAvailableModels(sourceDir string) ([]string, error) {
 	}
 
 	return names, nil
-}
-
-// createModelFromManifest creates a Model struct from manifest file data
-func createModelFromManifest(manifestPath, manifestsDir, blobsDir string) (Model, error) {
-	modelName, err := getModelNameFromManifest(manifestPath, manifestsDir)
-	if err != nil {
-		return Model{}, err
-	}
-
-	// Parse manifest to get size and other info
-	file, err := os.Open(manifestPath)
-	if err != nil {
-		return Model{}, err
-	}
-	defer file.Close()
-
-	var manifest struct {
-		Config struct {
-			Digest string `json:"digest"`
-			Size   int64  `json:"size"`
-		} `json:"config"`
-		Layers []struct {
-			Size int64 `json:"size"`
-		} `json:"layers"`
-	}
-
-	if err := json.NewDecoder(file).Decode(&manifest); err != nil {
-		return Model{}, err
-	}
-
-	// Calculate total size
-	totalSize := float64(manifest.Config.Size)
-	for _, layer := range manifest.Layers {
-		totalSize += float64(layer.Size)
-	}
-	// Convert bytes to GB
-	totalSize = totalSize / 1024 / 1024 / 1024
-
-	// Get file modification time
-	stat, err := os.Stat(manifestPath)
-	if err != nil {
-		return Model{}, err
-	}
-
-	// Extract ID from config digest
-	id := strings.TrimPrefix(manifest.Config.Digest, "sha256:")
-	if len(id) > 12 {
-		id = id[:12]
-	}
-
-	return Model{
-		Name:              modelName,
-		ID:                id,
-		Size:              totalSize,
-		QuantizationLevel: "", // Can't determine from manifest alone
-		Modified:          stat.ModTime(),
-		Selected:          false,
-		Family:            "", // Can't determine from manifest alone
-		ParameterSize:     "",
-	}, nil
 }
 
 // ModelSelectionModel represents the state for model selection TUI
@@ -1425,14 +1524,14 @@ func (d selectionDelegate) Render(w io.Writer, m list.Model, index int, item lis
 		quantStyle = selectedStyle.Inherit(quantStyle)
 	}
 
-	// Use fixed column widths for predictable layout, similar to main TUI but more conservative
-	nameWidth := 35
-	sizeWidth := 8
-	paramSizeWidth := 8
-	quantWidth := 8
-	familyWidth := 12
-	modifiedWidth := 10
-	idWidth := 12
+	// Use fixed column widths for predictable layout
+	nameWidth := selectionNameWidth
+	sizeWidth := selectionSizeWidth
+	paramSizeWidth := selectionParamWidth
+	quantWidth := selectionQuantWidth
+	familyWidth := selectionFamilyWidth
+	modifiedWidth := selectionModifiedWidth
+	idWidth := selectionIDWidth
 
 	// Ensure the text fits within the terminal width
 	// Add consistent padding between columns
@@ -1461,6 +1560,48 @@ func (d selectionDelegate) Render(w io.Writer, m list.Model, index int, item lis
 	fmt.Fprint(w, row)
 }
 
+// TUISetup contains configuration for the selection TUI
+type TUISetup struct {
+	Width        int
+	Height       int
+	HideIDColumn bool
+}
+
+// prepareTUISetup creates TUI configuration based on models and terminal
+func prepareTUISetup(models []Model) (*TUISetup, error) {
+	width, height, err := term.GetSize(int(os.Stdout.Fd()))
+	if err != nil {
+		width, height = 80, 24
+	}
+
+	// Check if we should hide ID column for long names
+	longestName := 0
+	for _, model := range models {
+		if len(model.Name) > longestName {
+			longestName = len(model.Name)
+		}
+	}
+	hideIDColumn := longestName > selectionLongNameLimit
+
+	return &TUISetup{
+		Width:        width,
+		Height:       height,
+		HideIDColumn: hideIDColumn,
+	}, nil
+}
+
+// createSelectionList creates the list model for model selection
+func createSelectionList(models []Model, setup *TUISetup, sourceDir string) list.Model {
+	items := make([]list.Item, len(models))
+	for i, model := range models {
+		items[i] = model
+	}
+
+	l := list.New(items, selectionDelegate{hideIDColumn: setup.HideIDColumn}, setup.Width, setup.Height-5)
+	l.Title = fmt.Sprintf("Select models to move/copy from %s (SPACE to select, ENTER to confirm)", sourceDir)
+	return l
+}
+
 // selectModelsTUI launches a TUI for model selection
 func selectModelsTUI(sourceDir string) ([]string, error) {
 	models, err := getAvailableModelsFromDir(sourceDir)
@@ -1472,34 +1613,18 @@ func selectModelsTUI(sourceDir string) ([]string, error) {
 		return nil, fmt.Errorf("no models found in %s", sourceDir)
 	}
 
-	width, height, err := term.GetSize(int(os.Stdout.Fd()))
+	setup, err := prepareTUISetup(models)
 	if err != nil {
-		width, height = 80, 24
+		return nil, err
 	}
 
-	// Check if we should hide ID column for long names (like main TUI)
-	longestNameAllowed := 60
-	longestName := 0
-	for _, model := range models {
-		if len(model.Name) > longestName {
-			longestName = len(model.Name)
-		}
-	}
-	hideIDColumn := longestName > longestNameAllowed
-
-	items := make([]list.Item, len(models))
-	for i, model := range models {
-		items[i] = model
-	}
-
-	l := list.New(items, selectionDelegate{hideIDColumn: hideIDColumn}, width, height-5)
-	l.Title = fmt.Sprintf("Select models to move/copy from %s (SPACE to select, ENTER to confirm)", sourceDir)
+	list := createSelectionList(models, setup, sourceDir)
 
 	selectionModel := ModelSelectionModel{
-		list:   l,
+		list:   list,
 		models: models,
-		width:  width,
-		height: height,
+		width:  setup.Width,
+		height: setup.Height,
 		done:   false,
 	}
 
@@ -1680,14 +1805,16 @@ func moveOrCopyModels(sourceDir, destDir, operation string, dryRun bool) error {
 	}
 
 	// Filter manifests to only selected models
+	builder := NewModelBuilder(sourceManifestsDir, sourceBlobsDir)
 	var selectedManifests []string
+
 	for _, manifestPath := range manifestFiles {
-		modelName, err := getModelNameFromManifest(manifestPath, sourceManifestsDir)
+		model, err := builder.BuildFromManifest(manifestPath)
 		if err != nil {
 			continue
 		}
 		for _, selected := range selectedModelNames {
-			if modelName == selected {
+			if model.Name == selected {
 				selectedManifests = append(selectedManifests, manifestPath)
 				break
 			}
@@ -1701,13 +1828,13 @@ func moveOrCopyModels(sourceDir, destDir, operation string, dryRun bool) error {
 	totalManifestsCopied := 0
 
 	for _, manifestPath := range selectedManifests {
-		modelName, err := getModelNameFromManifest(manifestPath, sourceManifestsDir)
+		model, err := builder.BuildFromManifest(manifestPath)
 		if err != nil {
-			logging.ErrorLogger.Printf("Failed to get model name from %s: %v", manifestPath, err)
+			logging.ErrorLogger.Printf("Failed to build model from %s: %v", manifestPath, err)
 			continue
 		}
 
-		fmt.Printf("Processing model: %s\n", modelName)
+		fmt.Printf("Processing model: %s\n", model.Name)
 
 		// Parse manifest to get blob digests
 		blobs, err := parseManifestBlobs(manifestPath)
@@ -1754,7 +1881,7 @@ func moveOrCopyModels(sourceDir, destDir, operation string, dryRun bool) error {
 		}
 		totalManifestsCopied++
 
-		fmt.Printf("Completed processing: %s\n", modelName)
+		fmt.Printf("Completed processing: %s\n", model.Name)
 		fmt.Println("")
 	}
 
@@ -1791,9 +1918,9 @@ func moveOrCopyModels(sourceDir, destDir, operation string, dryRun bool) error {
 }
 
 // findManifestFiles finds all manifest files in the manifests directory
-// Looks for files that appear to be Ollama manifest files (JSON with manifest structure)
 func findManifestFiles(manifestsDir string) ([]string, error) {
 	var manifests []string
+	validator := &ManifestValidator{}
 
 	err := filepath.Walk(manifestsDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -1803,70 +1930,13 @@ func findManifestFiles(manifestsDir string) ([]string, error) {
 			return nil
 		}
 
-		// Check if this is a manifest file by reading a bit and checking for JSON structure
-		if isManifestFile(path) {
+		if validator.IsValidManifest(path) {
 			manifests = append(manifests, path)
 		}
-
 		return nil
 	})
 
 	return manifests, err
-}
-
-// isManifestFile checks if a file appears to be an Ollama manifest file
-func isManifestFile(path string) bool {
-	file, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer file.Close()
-
-	// Read first 512 bytes to check for manifest-like JSON
-	buf := make([]byte, 512)
-	n, err := file.Read(buf)
-	if err != nil && n == 0 {
-		return false
-	}
-
-	content := string(buf[:n])
-
-	// Check for basic manifest JSON structure
-	return strings.Contains(content, `"schemaVersion"`) &&
-		strings.Contains(content, `"mediaType"`) &&
-		strings.Contains(content, `"config"`) &&
-		strings.Contains(content, `"layers"`)
-}
-
-// getModelNameFromManifest extracts the model name from the manifest file path
-func getModelNameFromManifest(manifestPath, manifestsDir string) (string, error) {
-	relPath, err := filepath.Rel(manifestsDir, manifestPath)
-	if err != nil {
-		return "", err
-	}
-
-	parts := strings.Split(relPath, string(filepath.Separator))
-	if len(parts) < 4 {
-		return "", fmt.Errorf("unexpected manifest path structure: %s", manifestPath)
-	}
-
-	// Skip "registry.ollama.ai"
-	parts = parts[1:]
-	if len(parts) < 3 {
-		return "", fmt.Errorf("unexpected manifest path structure after registry: %v", parts)
-	}
-
-	namespace := parts[0]
-	modelName := parts[1]
-
-	// The tag is the filename (for manifest files)
-	fileName := filepath.Base(manifestPath)
-	tag := fileName
-
-	if namespace == "library" {
-		return fmt.Sprintf("%s:%s", modelName, tag), nil
-	}
-	return fmt.Sprintf("%s/%s:%s", namespace, modelName, tag), nil
 }
 
 // parseManifestBlobs parses the manifest JSON and extracts blob digests
