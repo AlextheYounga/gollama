@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1213,4 +1214,265 @@ func extractParameters(content string) map[string]any {
 	}
 
 	return parameters
+}
+
+// moveOrCopyModels moves or copies Ollama models between directories by reading manifests and copying blobs
+func moveOrCopyModels(sourceDir, destDir, operation string, dryRun bool) error {
+	if dryRun {
+		fmt.Println("Dry run enabled — no files will be transferred.")
+		fmt.Printf("Operation: %s models from %s to %s\n", operation, sourceDir, destDir)
+		fmt.Println("")
+	}
+
+	// Validate source directory
+	if _, err := os.Stat(sourceDir); os.IsNotExist(err) {
+		return fmt.Errorf("source directory does not exist: %s", sourceDir)
+	}
+
+	// Create destination directory structure
+	destBlobsDir := filepath.Join(destDir, "blobs")
+	destManifestsDir := filepath.Join(destDir, "manifests")
+	if !dryRun {
+		if err := os.MkdirAll(destBlobsDir, 0755); err != nil {
+			return fmt.Errorf("failed to create destination blobs directory: %v", err)
+		}
+		if err := os.MkdirAll(destManifestsDir, 0755); err != nil {
+			return fmt.Errorf("failed to create destination manifests directory: %v", err)
+		}
+	}
+
+	sourceManifestsDir := filepath.Join(sourceDir, "manifests")
+	sourceBlobsDir := filepath.Join(sourceDir, "blobs")
+
+	// Find all manifest files
+	manifestFiles, err := findManifestFiles(sourceManifestsDir)
+	if err != nil {
+		return fmt.Errorf("failed to find manifest files: %v", err)
+	}
+
+	if len(manifestFiles) == 0 {
+		fmt.Println("No manifest files found in source directory")
+		return nil
+	}
+
+	fmt.Printf("Found %d manifest files to process\n", len(manifestFiles))
+	fmt.Println("")
+
+	totalBlobsCopied := 0
+	totalManifestsCopied := 0
+
+	for _, manifestPath := range manifestFiles {
+		modelName, err := getModelNameFromManifest(manifestPath, sourceManifestsDir)
+		if err != nil {
+			logging.ErrorLogger.Printf("Failed to get model name from %s: %v", manifestPath, err)
+			continue
+		}
+
+		fmt.Printf("Processing model: %s\n", modelName)
+
+		// Parse manifest to get blob digests
+		blobs, err := parseManifestBlobs(manifestPath)
+		if err != nil {
+			logging.ErrorLogger.Printf("Failed to parse manifest %s: %v", manifestPath, err)
+			continue
+		}
+
+		// Copy blobs
+		for _, blob := range blobs {
+			sourceBlob := filepath.Join(sourceBlobsDir, blob)
+			destBlob := filepath.Join(destBlobsDir, blob)
+
+			if dryRun {
+				if _, err := os.Stat(sourceBlob); os.IsNotExist(err) {
+					fmt.Printf("  Would skip missing blob: %s\n", blob)
+				} else {
+					fmt.Printf("  Would copy blob: %s\n", blob)
+				}
+			} else {
+				if err := copyFile(sourceBlob, destBlob); err != nil {
+					if os.IsNotExist(err) {
+						fmt.Printf("  Warning: Blob file not found: %s\n", sourceBlob)
+						continue
+					}
+					return fmt.Errorf("failed to copy blob %s: %v", blob, err)
+				}
+				fmt.Printf("  Copied blob: %s\n", blob)
+			}
+			totalBlobsCopied++
+		}
+
+		// Copy manifest
+		destManifestDir := getDestManifestDir(manifestPath, sourceManifestsDir, destManifestsDir)
+		destManifestPath := filepath.Join(destManifestDir, "latest")
+
+		if dryRun {
+			fmt.Printf("  Would copy manifest to: %s\n", destManifestPath)
+		} else {
+			if err := copyFile(manifestPath, destManifestPath); err != nil {
+				return fmt.Errorf("failed to copy manifest %s: %v", manifestPath, err)
+			}
+			fmt.Printf("  Copied manifest: %s\n", filepath.Base(filepath.Dir(destManifestPath)))
+		}
+		totalManifestsCopied++
+
+		fmt.Printf("Completed processing: %s\n", modelName)
+		fmt.Println("")
+	}
+
+	// For move operation, remove source files after successful copy
+	if operation == "move" && !dryRun {
+		fmt.Println("Removing source files...")
+		for _, manifestPath := range manifestFiles {
+			// Remove blobs
+			blobs, _ := parseManifestBlobs(manifestPath)
+			for _, blob := range blobs {
+				sourceBlob := filepath.Join(sourceBlobsDir, blob)
+				if err := os.Remove(sourceBlob); err != nil && !os.IsNotExist(err) {
+					logging.ErrorLogger.Printf("Failed to remove source blob %s: %v", sourceBlob, err)
+				}
+			}
+
+			// Remove manifest
+			if err := os.Remove(manifestPath); err != nil && !os.IsNotExist(err) {
+				logging.ErrorLogger.Printf("Failed to remove source manifest %s: %v", manifestPath, err)
+			}
+
+			// Try to remove empty directories
+			modelDir := filepath.Dir(manifestPath)
+			os.Remove(modelDir) // Ignore errors, directory might not be empty
+		}
+		fmt.Println("Source files removed.")
+	}
+
+	fmt.Printf("Operation completed successfully!\n")
+	fmt.Printf("Total blobs processed: %d\n", totalBlobsCopied)
+	fmt.Printf("Total manifests processed: %d\n", totalManifestsCopied)
+
+	return nil
+}
+
+// findManifestFiles finds all manifest files (named "latest") in the manifests directory
+func findManifestFiles(manifestsDir string) ([]string, error) {
+	var manifests []string
+
+	err := filepath.Walk(manifestsDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.Name() == "latest" && !info.IsDir() {
+			manifests = append(manifests, path)
+		}
+		return nil
+	})
+
+	return manifests, err
+}
+
+// getModelNameFromManifest extracts the model name from the manifest file path
+func getModelNameFromManifest(manifestPath, manifestsDir string) (string, error) {
+	// Path structure: .../manifests/registry.ollama.ai/namespace/model/tag/latest
+	// We want "namespace/model:tag"
+
+	relPath, err := filepath.Rel(manifestsDir, manifestPath)
+	if err != nil {
+		return "", err
+	}
+
+	parts := strings.Split(relPath, string(filepath.Separator))
+	if len(parts) < 5 {
+		return "", fmt.Errorf("unexpected manifest path structure: %s", manifestPath)
+	}
+
+	// Skip "registry.ollama.ai"
+	parts = parts[1:]
+	if len(parts) < 4 {
+		return "", fmt.Errorf("unexpected manifest path structure after registry: %v", parts)
+	}
+
+	namespace := parts[0]
+	modelName := parts[1]
+	tag := parts[2]
+
+	if namespace == "library" {
+		return fmt.Sprintf("%s:%s", modelName, tag), nil
+	}
+	return fmt.Sprintf("%s/%s:%s", namespace, modelName, tag), nil
+}
+
+// parseManifestBlobs parses the manifest JSON and extracts blob digests
+func parseManifestBlobs(manifestPath string) ([]string, error) {
+	file, err := os.Open(manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	var manifest struct {
+		Config struct {
+			Digest string `json:"digest"`
+		} `json:"config"`
+		Layers []struct {
+			Digest string `json:"digest"`
+		} `json:"layers"`
+	}
+
+	if err := json.NewDecoder(file).Decode(&manifest); err != nil {
+		return nil, err
+	}
+
+	var blobs []string
+
+	// Add config digest
+	if manifest.Config.Digest != "" {
+		digest := strings.TrimPrefix(manifest.Config.Digest, "sha256:")
+		blobs = append(blobs, "sha256-"+digest)
+	}
+
+	// Add layer digests
+	for _, layer := range manifest.Layers {
+		if layer.Digest != "" {
+			digest := strings.TrimPrefix(layer.Digest, "sha256:")
+			blobs = append(blobs, "sha256-"+digest)
+		}
+	}
+
+	return blobs, nil
+}
+
+// getDestManifestDir constructs the destination manifest directory path
+func getDestManifestDir(sourceManifest, sourceManifestsDir, destManifestsDir string) string {
+	relPath, _ := filepath.Rel(sourceManifestsDir, filepath.Dir(sourceManifest))
+	return filepath.Join(destManifestsDir, relPath)
+}
+
+// copyFile copies a file from src to dst
+func copyFile(src, dst string) error {
+	// Ensure destination directory exists
+	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+		return err
+	}
+
+	sourceFile, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer sourceFile.Close()
+
+	destFile, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer destFile.Close()
+
+	_, err = io.Copy(destFile, sourceFile)
+	if err != nil {
+		return err
+	}
+
+	// Copy permissions
+	sourceInfo, err := sourceFile.Stat()
+	if err != nil {
+		return err
+	}
+	return os.Chmod(dst, sourceInfo.Mode())
 }

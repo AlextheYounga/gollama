@@ -143,6 +143,10 @@ func main() {
 	contextFlag := flag.String("context", "", "Maximum context length (e.g., '32k' or '128k')")
 	quantFlag := flag.String("quant", "", "Specific quantisation level (e.g., 'Q4_0', 'Q5_K_M')")
 	vramToNthFlag := flag.String("vram-to-nth", "65536", "Top context length to search for (e.g., 65536, 32k, 2m)")
+	// Model move/copy flags
+	mvFlag := flag.Bool("mv", false, "Move models between Ollama directories")
+	cpFlag := flag.Bool("cp", false, "Copy models between Ollama directories")
+	dryRunFlag := flag.Bool("n", false, "Dry run: show what would be moved/copied without transferring files")
 
 	flag.Parse()
 
@@ -391,6 +395,35 @@ func main() {
 		}
 		modelName := flag.Args()[0]
 		editModelfile(client, modelName)
+		os.Exit(0)
+	}
+
+	if *mvFlag || *cpFlag {
+		var operation, flagName string
+		if *mvFlag {
+			operation = "move"
+			flagName = "mv"
+		} else {
+			operation = "copy"
+			flagName = "cp"
+		}
+
+		args := flag.Args()
+		if len(args) != 2 {
+			fmt.Printf("Usage: gollama -%s [-n] <source_dir> <dest_dir>\n", flagName)
+			fmt.Printf("Example: gollama -%s /usr/share/ollama/models /home/user/.ollama/models\n", flagName)
+			fmt.Printf("Example: gollama -%s -n /usr/share/ollama/models /home/user/.ollama/models\n", flagName)
+			os.Exit(1)
+		}
+
+		sourceDir := args[0]
+		destDir := args[1]
+
+		err := moveOrCopyModels(sourceDir, destDir, operation, *dryRunFlag)
+		if err != nil {
+			fmt.Printf("Error during %s operation: %v\n", operation, err)
+			os.Exit(1)
+		}
 		os.Exit(0)
 	}
 
