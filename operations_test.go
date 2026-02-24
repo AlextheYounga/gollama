@@ -101,7 +101,7 @@ func TestGetAvailableModels(t *testing.T) {
 		t.Fatalf("getAvailableModels failed: %v", err)
 	}
 
-	expected := []string{"testmodel:v1"}
+	expected := []string{"testmodel:latest"}
 	if len(models) != len(expected) {
 		t.Errorf("Expected %d models, got %d", len(expected), len(models))
 	}
@@ -235,8 +235,8 @@ func TestGetAvailableModelsFromDir(t *testing.T) {
 	}
 
 	if len(models) > 0 {
-		if models[0].Name != "testmodel:v1" {
-			t.Errorf("Expected model name 'testmodel:v1', got %s", models[0].Name)
+		if models[0].Name != "testmodel:latest" {
+			t.Errorf("Expected model name 'testmodel:latest', got %s", models[0].Name)
 		}
 		if models[0].ID != "abcd1234" {
 			t.Errorf("Expected model ID 'abcd1234', got %s", models[0].ID)

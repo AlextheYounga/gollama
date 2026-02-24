@@ -1366,7 +1366,9 @@ func (m *ModelSelectionModel) View() string {
 }
 
 // selectionDelegate handles model selection for the TUI
-type selectionDelegate struct{}
+type selectionDelegate struct {
+	hideIDColumn bool
+}
 
 func (d selectionDelegate) Height() int  { return 1 }
 func (d selectionDelegate) Spacing() int { return 0 }
@@ -1401,6 +1403,7 @@ func (d selectionDelegate) Render(w io.Writer, m list.Model, index int, item lis
 	modifiedStyle := styles.ItemDateStyle()
 
 	if index == m.Index() {
+		// Apply border and highlight styles for selected item
 		nameStyle = nameStyle.Bold(true).BorderLeft(true).BorderStyle(lipgloss.InnerHalfBlockBorder()).BorderForeground(styles.GetTheme().GetColour(styles.GetTheme().Colours.ItemBorder)).PaddingLeft(1)
 		sizeStyle = sizeStyle.Bold(true).BorderLeft(true).PaddingLeft(-2).PaddingRight(-2)
 		quantStyle = quantStyle.Bold(true).BorderLeft(true).PaddingLeft(-2).PaddingRight(-2)
@@ -1412,6 +1415,8 @@ func (d selectionDelegate) Render(w io.Writer, m list.Model, index int, item lis
 
 	if model.Selected {
 		selectedStyle := styles.SelectedItemStyle()
+		// Create new styles that inherit from selected style first
+		// Keep the foreground colour but add the background highlight
 		nameStyle = selectedStyle.Bold(true).Italic(true)
 		shaStyle = selectedStyle.Inherit(shaStyle)
 		dateStyle = selectedStyle.Inherit(dateStyle)
@@ -1420,8 +1425,17 @@ func (d selectionDelegate) Render(w io.Writer, m list.Model, index int, item lis
 		quantStyle = selectedStyle.Inherit(quantStyle)
 	}
 
-	nameWidth, sizeWidth, quantWidth, modifiedWidth, idWidth, familyWidth, paramSizeWidth := calculateColumnWidths(m.Width())
+	// Use fixed column widths for predictable layout, similar to main TUI but more conservative
+	nameWidth := 35
+	sizeWidth := 8
+	paramSizeWidth := 8
+	quantWidth := 8
+	familyWidth := 12
+	modifiedWidth := 10
+	idWidth := 12
 
+	// Ensure the text fits within the terminal width
+	// Add consistent padding between columns
 	padding := 2
 	name := nameStyle.Width(nameWidth).Render(truncate(model.Name, nameWidth-padding))
 	size := sizeStyle.Width(sizeWidth).Render(fmt.Sprintf("%*.2fGB", sizeWidth-padding-2, model.Size))
@@ -1429,11 +1443,20 @@ func (d selectionDelegate) Render(w io.Writer, m list.Model, index int, item lis
 	quant := quantStyle.Width(quantWidth).Render(fmt.Sprintf("%-*s", quantWidth-padding, model.QuantizationLevel))
 	family := familyStyle.Width(familyWidth).Render(fmt.Sprintf("%-*s", familyWidth-padding, model.Family))
 	modified := dateStyle.Width(modifiedWidth).Render(fmt.Sprintf("%-*s", modifiedWidth-padding, model.Modified.Format("2006-01-02")))
-	id := shaStyle.Width(idWidth).Render(fmt.Sprintf("%-*s", idWidth-padding, model.ID))
 
+	// Add padding between columns
 	spacer := strings.Repeat(" ", padding)
-	row := fmt.Sprintf("%s%s%s%s%s%s%s%s%s%s%s%s%s",
-		name, spacer, size, spacer, paramSize, spacer, quant, spacer, family, spacer, modified, spacer, id)
+
+	var row string
+	if d.hideIDColumn {
+		// Hide ID column if names are too long (like main TUI)
+		row = fmt.Sprintf("%s%s%s%s%s%s%s%s%s%s%s",
+			name, spacer, size, spacer, paramSize, spacer, quant, spacer, family, spacer, modified)
+	} else {
+		id := shaStyle.Width(idWidth).Render(fmt.Sprintf("%-*s", idWidth-padding, model.ID))
+		row = fmt.Sprintf("%s%s%s%s%s%s%s%s%s%s%s%s%s",
+			name, spacer, size, spacer, paramSize, spacer, quant, spacer, family, spacer, modified, spacer, id)
+	}
 
 	fmt.Fprint(w, row)
 }
@@ -1454,12 +1477,22 @@ func selectModelsTUI(sourceDir string) ([]string, error) {
 		width, height = 80, 24
 	}
 
+	// Check if we should hide ID column for long names (like main TUI)
+	longestNameAllowed := 60
+	longestName := 0
+	for _, model := range models {
+		if len(model.Name) > longestName {
+			longestName = len(model.Name)
+		}
+	}
+	hideIDColumn := longestName > longestNameAllowed
+
 	items := make([]list.Item, len(models))
 	for i, model := range models {
 		items[i] = model
 	}
 
-	l := list.New(items, selectionDelegate{}, width, height-5)
+	l := list.New(items, selectionDelegate{hideIDColumn: hideIDColumn}, width, height-5)
 	l.Title = fmt.Sprintf("Select models to move/copy from %s (SPACE to select, ENTER to confirm)", sourceDir)
 
 	selectionModel := ModelSelectionModel{
@@ -1518,6 +1551,73 @@ func selectModels(models []string) ([]string, error) {
 	return selected, nil
 }
 
+// checkPermissions checks if the user has read/write access to the required directories
+func checkPermissions(sourceDir, destDir string) error {
+	// Check source directory access
+	if _, err := os.Stat(sourceDir); os.IsNotExist(err) {
+		return fmt.Errorf("source directory does not exist: %s", sourceDir)
+	}
+
+	// Check if we can read the source manifests directory
+	sourceManifests := filepath.Join(sourceDir, "manifests")
+	if info, err := os.Stat(sourceManifests); err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("source manifests directory does not exist: %s", sourceManifests)
+		}
+		if os.IsPermission(err) {
+			return fmt.Errorf("permission denied accessing source manifests directory: %s\nTry running with 'sudo gollama' or ensure the ollama service is stopped and you have access to the model files", sourceManifests)
+		}
+		return fmt.Errorf("cannot access source manifests directory: %v", err)
+	} else if !info.IsDir() {
+		return fmt.Errorf("source manifests path is not a directory: %s", sourceManifests)
+	}
+
+	// Test read access to manifests
+	manifests, err := findManifestFiles(sourceManifests)
+	if err != nil {
+		if os.IsPermission(err) {
+			return fmt.Errorf("permission denied reading source manifests: %s\nTry running with 'sudo gollama' or ensure the ollama service is stopped and you have access to the model files", sourceManifests)
+		}
+		return fmt.Errorf("cannot read source manifests: %v", err)
+	}
+
+	// If we found manifests but can't access them, check permissions
+	if len(manifests) > 0 {
+		for _, manifest := range manifests {
+			if _, err := os.Open(manifest); err != nil {
+				if os.IsPermission(err) {
+					return fmt.Errorf("permission denied accessing source manifest: %s\nTry running with 'sudo' or ensure you have read access to %s", manifest, sourceDir)
+				}
+			}
+			break // Just check the first one
+		}
+	}
+
+	// Check destination access (only if not dry run)
+	if info, err := os.Stat(destDir); err != nil {
+		if os.IsNotExist(err) {
+			// Try to create destination directories
+			testDest := filepath.Join(destDir, "manifests", "test")
+			if err := os.MkdirAll(testDest, 0755); err != nil {
+				if os.IsPermission(err) {
+					return fmt.Errorf("cannot create destination directories (permission denied): %s\nTry running with 'sudo gollama' or ensure you have write access to create directories in the destination path", destDir)
+				}
+				return fmt.Errorf("cannot create destination directories: %v", err)
+			}
+			// Clean up test directory
+			os.RemoveAll(testDest)
+		} else if os.IsPermission(err) {
+			return fmt.Errorf("permission denied accessing destination directory: %s\nTry running with 'sudo gollama' or ensure you have access to the destination path", destDir)
+		} else {
+			return fmt.Errorf("cannot access destination directory: %v", err)
+		}
+	} else if !info.IsDir() {
+		return fmt.Errorf("destination path is not a directory: %s", destDir)
+	}
+
+	return nil
+}
+
 // moveOrCopyModels moves or copies Ollama models between directories by reading manifests and copying blobs
 func moveOrCopyModels(sourceDir, destDir, operation string, dryRun bool) error {
 	if dryRun {
@@ -1526,9 +1626,9 @@ func moveOrCopyModels(sourceDir, destDir, operation string, dryRun bool) error {
 		fmt.Println("")
 	}
 
-	// Validate source directory
-	if _, err := os.Stat(sourceDir); os.IsNotExist(err) {
-		return fmt.Errorf("source directory does not exist: %s", sourceDir)
+	// Check permissions before proceeding
+	if err := checkPermissions(sourceDir, destDir); err != nil {
+		return err
 	}
 
 	// Create destination directory structure
@@ -1690,7 +1790,8 @@ func moveOrCopyModels(sourceDir, destDir, operation string, dryRun bool) error {
 	return nil
 }
 
-// findManifestFiles finds all manifest files (named "latest") in the manifests directory
+// findManifestFiles finds all manifest files in the manifests directory
+// Looks for files that appear to be Ollama manifest files (JSON with manifest structure)
 func findManifestFiles(manifestsDir string) ([]string, error) {
 	var manifests []string
 
@@ -1698,39 +1799,69 @@ func findManifestFiles(manifestsDir string) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		if info.Name() == "latest" && !info.IsDir() {
+		if info.IsDir() {
+			return nil
+		}
+
+		// Check if this is a manifest file by reading a bit and checking for JSON structure
+		if isManifestFile(path) {
 			manifests = append(manifests, path)
 		}
+
 		return nil
 	})
 
 	return manifests, err
 }
 
+// isManifestFile checks if a file appears to be an Ollama manifest file
+func isManifestFile(path string) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+
+	// Read first 512 bytes to check for manifest-like JSON
+	buf := make([]byte, 512)
+	n, err := file.Read(buf)
+	if err != nil && n == 0 {
+		return false
+	}
+
+	content := string(buf[:n])
+
+	// Check for basic manifest JSON structure
+	return strings.Contains(content, `"schemaVersion"`) &&
+		strings.Contains(content, `"mediaType"`) &&
+		strings.Contains(content, `"config"`) &&
+		strings.Contains(content, `"layers"`)
+}
+
 // getModelNameFromManifest extracts the model name from the manifest file path
 func getModelNameFromManifest(manifestPath, manifestsDir string) (string, error) {
-	// Path structure: .../manifests/registry.ollama.ai/namespace/model/tag/latest
-	// We want "namespace/model:tag"
-
 	relPath, err := filepath.Rel(manifestsDir, manifestPath)
 	if err != nil {
 		return "", err
 	}
 
 	parts := strings.Split(relPath, string(filepath.Separator))
-	if len(parts) < 5 {
+	if len(parts) < 4 {
 		return "", fmt.Errorf("unexpected manifest path structure: %s", manifestPath)
 	}
 
 	// Skip "registry.ollama.ai"
 	parts = parts[1:]
-	if len(parts) < 4 {
+	if len(parts) < 3 {
 		return "", fmt.Errorf("unexpected manifest path structure after registry: %v", parts)
 	}
 
 	namespace := parts[0]
 	modelName := parts[1]
-	tag := parts[2]
+
+	// The tag is the filename (for manifest files)
+	fileName := filepath.Base(manifestPath)
+	tag := fileName
 
 	if namespace == "library" {
 		return fmt.Sprintf("%s:%s", modelName, tag), nil
