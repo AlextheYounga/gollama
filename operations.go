@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/table"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -20,6 +21,7 @@ import (
 	"github.com/sammcj/gollama/v2/config"
 	"github.com/sammcj/gollama/v2/logging"
 	"github.com/sammcj/gollama/v2/styles"
+	"golang.org/x/term"
 )
 
 func runModel(model string, cfg *config.Config) tea.Cmd {
@@ -1216,6 +1218,306 @@ func extractParameters(content string) map[string]any {
 	return parameters
 }
 
+// getAvailableModelsFromDir scans the source directory and returns a list of Model structs
+func getAvailableModelsFromDir(sourceDir string) ([]Model, error) {
+	sourceManifestsDir := filepath.Join(sourceDir, "manifests")
+	sourceBlobsDir := filepath.Join(sourceDir, "blobs")
+
+	manifestFiles, err := findManifestFiles(sourceManifestsDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find manifest files: %v", err)
+	}
+
+	var models []Model
+	for _, manifestPath := range manifestFiles {
+		model, err := createModelFromManifest(manifestPath, sourceManifestsDir, sourceBlobsDir)
+		if err != nil {
+			logging.ErrorLogger.Printf("Failed to create model from %s: %v", manifestPath, err)
+			continue
+		}
+		models = append(models, model)
+	}
+
+	return models, nil
+}
+
+// getAvailableModels scans the source directory and returns a list of model names (for backward compatibility)
+func getAvailableModels(sourceDir string) ([]string, error) {
+	models, err := getAvailableModelsFromDir(sourceDir)
+	if err != nil {
+		return nil, err
+	}
+
+	var names []string
+	for _, model := range models {
+		names = append(names, model.Name)
+	}
+
+	return names, nil
+}
+
+// createModelFromManifest creates a Model struct from manifest file data
+func createModelFromManifest(manifestPath, manifestsDir, blobsDir string) (Model, error) {
+	modelName, err := getModelNameFromManifest(manifestPath, manifestsDir)
+	if err != nil {
+		return Model{}, err
+	}
+
+	// Parse manifest to get size and other info
+	file, err := os.Open(manifestPath)
+	if err != nil {
+		return Model{}, err
+	}
+	defer file.Close()
+
+	var manifest struct {
+		Config struct {
+			Digest string `json:"digest"`
+			Size   int64  `json:"size"`
+		} `json:"config"`
+		Layers []struct {
+			Size int64 `json:"size"`
+		} `json:"layers"`
+	}
+
+	if err := json.NewDecoder(file).Decode(&manifest); err != nil {
+		return Model{}, err
+	}
+
+	// Calculate total size
+	totalSize := float64(manifest.Config.Size)
+	for _, layer := range manifest.Layers {
+		totalSize += float64(layer.Size)
+	}
+	// Convert bytes to GB
+	totalSize = totalSize / 1024 / 1024 / 1024
+
+	// Get file modification time
+	stat, err := os.Stat(manifestPath)
+	if err != nil {
+		return Model{}, err
+	}
+
+	// Extract ID from config digest
+	id := strings.TrimPrefix(manifest.Config.Digest, "sha256:")
+	if len(id) > 12 {
+		id = id[:12]
+	}
+
+	return Model{
+		Name:              modelName,
+		ID:                id,
+		Size:              totalSize,
+		QuantizationLevel: "", // Can't determine from manifest alone
+		Modified:          stat.ModTime(),
+		Selected:          false,
+		Family:            "", // Can't determine from manifest alone
+		ParameterSize:     "",
+	}, nil
+}
+
+// ModelSelectionModel represents the state for model selection TUI
+type ModelSelectionModel struct {
+	list     list.Model
+	models   []Model
+	width    int
+	height   int
+	selected []string
+	done     bool
+}
+
+// Init initializes the model
+func (m *ModelSelectionModel) Init() tea.Cmd {
+	return nil
+}
+
+// Update handles messages
+func (m *ModelSelectionModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "q", "esc", "ctrl+c":
+			m.done = true
+			return m, tea.Quit
+		case "enter":
+			// Collect selected models
+			for _, model := range m.models {
+				if model.Selected {
+					m.selected = append(m.selected, model.Name)
+				}
+			}
+			m.done = true
+			return m, tea.Quit
+		}
+	}
+
+	var cmd tea.Cmd
+	m.list, cmd = m.list.Update(msg)
+	return m, cmd
+}
+
+// View renders the model
+func (m *ModelSelectionModel) View() string {
+	if m.done {
+		return ""
+	}
+
+	return m.list.View() + "\n\nPress SPACE to select/deselect models, ENTER to confirm, Q to quit"
+}
+
+// selectionDelegate handles model selection for the TUI
+type selectionDelegate struct{}
+
+func (d selectionDelegate) Height() int  { return 1 }
+func (d selectionDelegate) Spacing() int { return 0 }
+
+func (d selectionDelegate) Update(msg tea.Msg, m *list.Model) tea.Cmd {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		if msg.String() == " " { // space key pressed
+			i, ok := m.SelectedItem().(Model)
+			if ok {
+				i.Selected = !i.Selected
+				m.SetItem(m.Index(), i)
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+func (d selectionDelegate) Render(w io.Writer, m list.Model, index int, item list.Item) {
+	model, ok := item.(Model)
+	if !ok {
+		return
+	}
+
+	nameStyle := styles.ItemNameStyle(index)
+	dateStyle := styles.ItemDateStyle()
+	shaStyle := styles.ItemShaStyle()
+	sizeStyle := styles.SizeStyle(model.Size)
+	familyStyle := styles.FamilyStyle(model.Family)
+	quantStyle := styles.QuantStyle(model.QuantizationLevel)
+	modifiedStyle := styles.ItemDateStyle()
+
+	if index == m.Index() {
+		nameStyle = nameStyle.Bold(true).BorderLeft(true).BorderStyle(lipgloss.InnerHalfBlockBorder()).BorderForeground(styles.GetTheme().GetColour(styles.GetTheme().Colours.ItemBorder)).PaddingLeft(1)
+		sizeStyle = sizeStyle.Bold(true).BorderLeft(true).PaddingLeft(-2).PaddingRight(-2)
+		quantStyle = quantStyle.Bold(true).BorderLeft(true).PaddingLeft(-2).PaddingRight(-2)
+		familyStyle = familyStyle.Bold(true).BorderLeft(true).PaddingLeft(-2).PaddingRight(-2)
+		modifiedStyle = modifiedStyle.Bold(true).BorderLeft(true).PaddingLeft(-2).PaddingRight(-2)
+		shaStyle = shaStyle.Bold(true).BorderLeft(true).PaddingLeft(-2).PaddingRight(-2)
+		dateStyle = dateStyle.Bold(true).BorderLeft(true).PaddingLeft(-2).PaddingRight(-2)
+	}
+
+	if model.Selected {
+		selectedStyle := styles.SelectedItemStyle()
+		nameStyle = selectedStyle.Bold(true).Italic(true)
+		shaStyle = selectedStyle.Inherit(shaStyle)
+		dateStyle = selectedStyle.Inherit(dateStyle)
+		sizeStyle = selectedStyle.Inherit(sizeStyle)
+		familyStyle = selectedStyle.Inherit(familyStyle)
+		quantStyle = selectedStyle.Inherit(quantStyle)
+	}
+
+	nameWidth, sizeWidth, quantWidth, modifiedWidth, idWidth, familyWidth, paramSizeWidth := calculateColumnWidths(m.Width())
+
+	padding := 2
+	name := nameStyle.Width(nameWidth).Render(truncate(model.Name, nameWidth-padding))
+	size := sizeStyle.Width(sizeWidth).Render(fmt.Sprintf("%*.2fGB", sizeWidth-padding-2, model.Size))
+	paramSize := styles.ParamSizeStyle(model.ParameterSize).Width(paramSizeWidth).Render(fmt.Sprintf("%-*s", paramSizeWidth-padding, model.ParameterSize))
+	quant := quantStyle.Width(quantWidth).Render(fmt.Sprintf("%-*s", quantWidth-padding, model.QuantizationLevel))
+	family := familyStyle.Width(familyWidth).Render(fmt.Sprintf("%-*s", familyWidth-padding, model.Family))
+	modified := dateStyle.Width(modifiedWidth).Render(fmt.Sprintf("%-*s", modifiedWidth-padding, model.Modified.Format("2006-01-02")))
+	id := shaStyle.Width(idWidth).Render(fmt.Sprintf("%-*s", idWidth-padding, model.ID))
+
+	spacer := strings.Repeat(" ", padding)
+	row := fmt.Sprintf("%s%s%s%s%s%s%s%s%s%s%s%s%s",
+		name, spacer, size, spacer, paramSize, spacer, quant, spacer, family, spacer, modified, spacer, id)
+
+	fmt.Fprint(w, row)
+}
+
+// selectModelsTUI launches a TUI for model selection
+func selectModelsTUI(sourceDir string) ([]string, error) {
+	models, err := getAvailableModelsFromDir(sourceDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get models: %v", err)
+	}
+
+	if len(models) == 0 {
+		return nil, fmt.Errorf("no models found in %s", sourceDir)
+	}
+
+	width, height, err := term.GetSize(int(os.Stdout.Fd()))
+	if err != nil {
+		width, height = 80, 24
+	}
+
+	items := make([]list.Item, len(models))
+	for i, model := range models {
+		items[i] = model
+	}
+
+	l := list.New(items, selectionDelegate{}, width, height-5)
+	l.Title = fmt.Sprintf("Select models to move/copy from %s (SPACE to select, ENTER to confirm)", sourceDir)
+
+	selectionModel := ModelSelectionModel{
+		list:   l,
+		models: models,
+		width:  width,
+		height: height,
+		done:   false,
+	}
+
+	p := tea.NewProgram(&selectionModel, tea.WithAltScreen())
+	finalModel, err := p.Run()
+	if err != nil {
+		return nil, fmt.Errorf("TUI error: %v", err)
+	}
+
+	result := finalModel.(*ModelSelectionModel)
+	return result.selected, nil
+}
+
+// selectModels interactively lets the user select which models to move/copy (fallback text-based)
+func selectModels(models []string) ([]string, error) {
+	if len(models) == 0 {
+		return nil, fmt.Errorf("no models found")
+	}
+
+	fmt.Println("Available models:")
+	for i, model := range models {
+		fmt.Printf("  %d) %s\n", i+1, model)
+	}
+	fmt.Println()
+	fmt.Println("Enter model numbers to select (comma-separated, e.g., '1,3,5' or 'all' for all):")
+
+	var input string
+	fmt.Scanln(&input)
+
+	if input == "all" || input == "" {
+		return models, nil
+	}
+
+	var selected []string
+	parts := strings.Split(input, ",")
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if num, err := strconv.Atoi(part); err == nil {
+			if num >= 1 && num <= len(models) {
+				selected = append(selected, models[num-1])
+			}
+		}
+	}
+
+	if len(selected) == 0 {
+		return nil, fmt.Errorf("no valid models selected")
+	}
+
+	return selected, nil
+}
+
 // moveOrCopyModels moves or copies Ollama models between directories by reading manifests and copying blobs
 func moveOrCopyModels(sourceDir, destDir, operation string, dryRun bool) error {
 	if dryRun {
@@ -1244,24 +1546,61 @@ func moveOrCopyModels(sourceDir, destDir, operation string, dryRun bool) error {
 	sourceManifestsDir := filepath.Join(sourceDir, "manifests")
 	sourceBlobsDir := filepath.Join(sourceDir, "blobs")
 
-	// Find all manifest files
+	// Get available models
+	models, err := getAvailableModels(sourceDir)
+	if err != nil {
+		return fmt.Errorf("failed to get available models: %v", err)
+	}
+
+	if len(models) == 0 {
+		fmt.Println("No models found in source directory")
+		return nil
+	}
+
+	// Let user select models using TUI
+	selectedModelNames, err := selectModelsTUI(sourceDir)
+	if err != nil {
+		// Fallback to text-based selection if TUI fails
+		logging.InfoLogger.Printf("TUI selection failed, falling back to text selection: %v", err)
+		selectedModelNames, err = selectModels(models)
+		if err != nil {
+			return fmt.Errorf("failed to select models: %v", err)
+		}
+	}
+
+	if len(selectedModelNames) == 0 {
+		fmt.Println("No models selected")
+		return nil
+	}
+
+	// Find manifest files for selected models
 	manifestFiles, err := findManifestFiles(sourceManifestsDir)
 	if err != nil {
 		return fmt.Errorf("failed to find manifest files: %v", err)
 	}
 
-	if len(manifestFiles) == 0 {
-		fmt.Println("No manifest files found in source directory")
-		return nil
+	// Filter manifests to only selected models
+	var selectedManifests []string
+	for _, manifestPath := range manifestFiles {
+		modelName, err := getModelNameFromManifest(manifestPath, sourceManifestsDir)
+		if err != nil {
+			continue
+		}
+		for _, selected := range selectedModelNames {
+			if modelName == selected {
+				selectedManifests = append(selectedManifests, manifestPath)
+				break
+			}
+		}
 	}
 
-	fmt.Printf("Found %d manifest files to process\n", len(manifestFiles))
+	fmt.Printf("Selected %d model(s) to %s\n", len(selectedModelNames), operation)
 	fmt.Println("")
 
 	totalBlobsCopied := 0
 	totalManifestsCopied := 0
 
-	for _, manifestPath := range manifestFiles {
+	for _, manifestPath := range selectedManifests {
 		modelName, err := getModelNameFromManifest(manifestPath, sourceManifestsDir)
 		if err != nil {
 			logging.ErrorLogger.Printf("Failed to get model name from %s: %v", manifestPath, err)
@@ -1322,7 +1661,7 @@ func moveOrCopyModels(sourceDir, destDir, operation string, dryRun bool) error {
 	// For move operation, remove source files after successful copy
 	if operation == "move" && !dryRun {
 		fmt.Println("Removing source files...")
-		for _, manifestPath := range manifestFiles {
+		for _, manifestPath := range selectedManifests {
 			// Remove blobs
 			blobs, _ := parseManifestBlobs(manifestPath)
 			for _, blob := range blobs {
